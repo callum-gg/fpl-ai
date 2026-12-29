@@ -3,7 +3,13 @@
 Next-GW points are FPL's own ep_next; the two GWs after are that rate scaled by fixture
 difficulty. Free transfers only, greedy. Stdlib only: the cloud sandbox has no requests/numpy.
 
-    python3 scripts/basic_pick.py [entry_id] [--ft N]
+    python3 scripts/basic_pick.py [entry_id] [--ft N] [--publish] [--request]
+
+--publish  put the pick in the shared gist, where the widget and web app show it as "Basic"
+--request  ask the PC to run the full model when it is next awake
+Both need FPL_GIST_ID and FPL_GIST_TOKEN (gist access only) in the environment. With the id,
+the pick also starts from the squad the PC last synced, which FPL's public API does not show
+before a deadline.
 
 The last line starts "PUSH:" and is a one-line summary for a phone notification.
 """
@@ -11,6 +17,7 @@ The last line starts "PUSH:" and is a one-line summary for a phone notification.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.request
 from collections import Counter
@@ -30,6 +37,33 @@ def get(path: str):
     req = urllib.request.Request(API + path, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
+
+
+def gist(files: dict | None = None) -> dict:
+    """Read the shared gist's files, or write these: {name: object}."""
+    headers = {"User-Agent": "fpl-ai", "Accept": "application/vnd.github+json"}
+    if token := os.environ.get("FPL_GIST_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    body = None if files is None else json.dumps(
+        {"files": {n: {"content": json.dumps(d, ensure_ascii=False)} for n, d in files.items()}}
+    ).encode()
+    req = urllib.request.Request("https://api.github.com/gists/" + os.environ["FPL_GIST_ID"],
+                                 data=body, headers=headers, method="PATCH" if files else "GET")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)["files"]
+
+
+def synced_squad(next_gw: int) -> dict | None:
+    """The squad as the PC last read it from FPL, if it is for the coming gameweek."""
+    if not os.environ.get("FPL_GIST_ID"):
+        return None
+    try:
+        squad = json.loads(gist()["state.json"]["content"])["squad"]
+    except Exception as e:  # noqa: BLE001 - the public API still gives a usable squad
+        print(f"(shared squad unavailable, using FPL's public one: {e})", file=sys.stderr)
+        return None
+    ok = squad and squad["gw"] == next_gw and len([p for p in squad["picks"] if p["id"]]) == 15
+    return squad if ok else None
 
 
 def free_transfers(history: dict, next_gw: int) -> int:
@@ -57,9 +91,17 @@ def uk(iso: str) -> str:
 
 
 def main(argv: list[str]) -> None:
+    argv = list(argv)
+    ft_override = None
+    if "--ft" in argv:
+        i = argv.index("--ft")
+        ft_override = int(argv[i + 1])
+        del argv[i:i + 2]
     args = [a for a in argv if not a.startswith("--")]
     entry = int(args[0]) if args else 6756292
-    ft_override = int(argv[argv.index("--ft") + 1]) if "--ft" in argv else None
+    if "--request" in argv:     # first, so a pick that fails still leaves the request behind
+        gist({"request.json": {"requested_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}})
+        print("Full run requested: the PC starts it within about 5 minutes of being awake.\n")
 
     boot = get("bootstrap-static/")
     now = datetime.now(timezone.utc)
@@ -81,10 +123,17 @@ def main(argv: list[str]) -> None:
         squad = [p["element"] for p in get(f"entry/{entry}/event/{cur_gw - 1}/picks/")["picks"]]
     # Transfers already made for the coming deadline show here once confirmed.
     pending = [t for t in transfers if t["event"] == next_gw]
+    synced = synced_squad(next_gw)
+    if synced:
+        squad, bank = [p["id"] for p in synced["picks"]], synced["bank"]
+        since = datetime.fromisoformat(synced["synced_at"])
+        pending = [t for t in pending
+                   if datetime.fromisoformat(t["time"].replace("Z", "+00:00")) > since]
     for t in pending:
         squad = [t["element_in"] if p == t["element_out"] else p for p in squad]
         bank += t["element_out_cost"] - t["element_in_cost"]
-    ft = ft_override if ft_override is not None else free_transfers(history, next_gw)
+    ft = (ft_override if ft_override is not None
+          else synced["free_transfers"] if synced else free_transfers(history, next_gw))
     ft = max(0, ft - len(pending))
 
     # Selling price: purchase + half the rise, rounded down. Purchase is the latest transfer in,
@@ -103,7 +152,8 @@ def main(argv: list[str]) -> None:
         now_c, buy = els[pid]["now_cost"], purchase(pid)
         return now_c if now_c <= buy else buy + (now_c - buy) // 2
 
-    sell = {pid: selling(pid) for pid in squad}
+    known = {p["id"]: p["sell"] for p in synced["picks"]} if synced else {}
+    sell = {pid: known.get(pid) or selling(pid) for pid in squad}
 
     fx: dict[int, dict[int, list[int]]] = {}
     for f in get("fixtures/"):
@@ -205,6 +255,25 @@ def main(argv: list[str]) -> None:
     lines.append(f"PUSH: GW{next_gw} cloud pick: {move_txt}. C {els[cap]['web_name']}, "
                  f"VC {els[vice]['web_name']}. Deadline {uk(nxt['deadline_time'])}.")
     print("\n".join(lines))
+
+    if "--publish" in argv:
+        def player(pid: int) -> dict:
+            return {"name": els[pid]["web_name"], "team": teams[els[pid]["team"]],
+                    "pos": POS[els[pid]["element_type"]], "xp": ep(pid)}
+
+        # The same shape as a variant in state.json (api/src/fplai/publish.py).
+        gist({"basic.json": {"v": 1, "gw": next_gw, "deadline": nxt["deadline_time"], "variant": {
+            "id": "basic", "label": "Basic", "source": "cloud",
+            "generated_at": now.isoformat(timespec="seconds"),
+            "headline": f"Basic pick from FPL's own expected points, not your model: {move_txt}.",
+            "transfers": [{"out": player(o), "in": player(i), "out_price": None,
+                           "in_price": els[i]["now_cost"]} for o, i, _ in moves],
+            "hits": 0, "chip": None, "formation": formation, "xp": round(top, 1),
+            "xp_horizon": None, "gain": None, "bank_after": bk,
+            "free_transfers": ft, "captain": els[cap]["web_name"], "vice": els[vice]["web_name"],
+            "xi": [player(p) for t in POS for p in xi if els[p]["element_type"] == t],
+            "bench": [player(p) for p in bench], "warnings": flags}}})
+        print("Published to the shared gist.", file=sys.stderr)
 
 
 if __name__ == "__main__":

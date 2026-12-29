@@ -12,6 +12,9 @@ when the deadline is 15:00 or later. The same rule is in the PC runner,
 
     python3 scripts/deadline_watch.py <status_json_url> [--at 2026-12-04T21:07:00Z]
 
+The team itself is in state.json, beside status.json: the app publishes every run there, so a
+recent team counts even when the deadline task is what failed.
+
 Prints one JSON object. Stdlib only.
 """
 
@@ -27,6 +30,7 @@ LONDON = ZoneInfo("Europe/London")
 SLOTS_UTC = [(7, 7), (11, 7), (15, 7), (21, 7)]  # keep in step with the routine's cron
 # A routine fires a few minutes late at most; this window attributes a run to its slot.
 EARLY, LATE = timedelta(minutes=20), timedelta(minutes=100)
+TEAM_MAX_AGE = timedelta(hours=24)
 
 
 def fetch(url: str):
@@ -66,6 +70,19 @@ def roles(deadline: datetime, now: datetime) -> tuple[list[str], dict]:
                  "check_slot_utc": check_slot.isoformat(), "last_slot_utc": last_slot.isoformat()}
 
 
+def with_team(status: dict, state: dict, gw: int, now: datetime) -> dict:
+    """The deadline task's status, with the app's team if there is a recent one for this week."""
+    made = [v["generated_at"] for v in state.get("variants", [])[:1]] if state.get("gw") == gw else []
+    if not made or now - datetime.fromisoformat(made[0]) > TEAM_MAX_AGE:
+        return status
+    mine = status if status.get("gw") == gw else {}
+    warnings = list(mine.get("warnings", []))
+    if mine.get("state") not in (None, "done"):
+        warnings.append(f"The deadline run is {mine['state']}; this team is from an earlier run.")
+    return {**mine, "gw": gw, "state": "done", "finished_at": made[0], "push": state["push"],
+            "team_md": state["team_md"], "warnings": warnings}
+
+
 def main(argv: list[str]) -> dict:
     status_url = argv[0]
     now = (datetime.fromisoformat(argv[argv.index("--at") + 1].replace("Z", "+00:00"))
@@ -75,11 +92,16 @@ def main(argv: list[str]) -> dict:
     except Exception as e:  # noqa: BLE001 - a missing status is itself the news
         status = {"state": "unreadable", "error": str(e)[:200]}
     try:
+        state = fetch(status_url.rsplit("/", 1)[0] + "/state.json")
+    except Exception:  # noqa: BLE001 - the deadline task's own status still stands
+        state = {}
+    try:
         events = [(e["id"], e["deadline_time"])
                   for e in fetch("https://fantasy.premierleague.com/api/bootstrap-static/")["events"]]
         source = "fpl"
     except Exception:  # noqa: BLE001 - FPL blocked or down: use the PC's last copy
-        events = [(e["gw"], e["deadline"]) for e in status.get("upcoming", [])]
+        events = [(e["gw"], e["deadline"])
+                  for e in state.get("upcoming") or status.get("upcoming", [])]
         source = "pc_snapshot"
     upcoming = [(gw, datetime.fromisoformat(d.replace("Z", "+00:00"))) for gw, d in events]
     upcoming = [(gw, d) for gw, d in upcoming if d > now]
@@ -87,6 +109,7 @@ def main(argv: list[str]) -> dict:
         return {"role": "none", "reason": "no upcoming deadline known", "deadline_source": source}
     gw, deadline = upcoming[0]
     role, when = roles(deadline, now)
+    status = with_team(status, state, gw, now)
     fresh = status.get("gw") == gw
     return {
         "role": "+".join(role) or "none",
@@ -117,6 +140,18 @@ def _selfcheck() -> None:
     assert pc_run(bst).astimezone(LONDON).hour == 18
     assert roles(bst, at("2027-04-09T21:07"))[0] == ["check"]  # PC 17:00 UTC + 3h
     assert roles(bst, at("2027-04-10T07:07"))[0] == ["last"]
+    # A team from any run counts, unless it is old or for another week.
+    now = at("2026-12-29T11:15")
+    state = {"gw": 18, "push": "p", "team_md": "t",
+             "variants": [{"generated_at": "2026-12-29T07:13:00+00:00"}]}
+    failed = {"gw": 18, "state": "failed", "error": "x"}
+    got = with_team(failed, state, 18, now)
+    assert (got["state"], got["push"], len(got["warnings"])) == ("done", "p", 1)
+    assert with_team({"state": "unreadable"}, state, 18, now)["state"] == "done"
+    assert with_team(failed, state, 19, now) is failed
+    assert with_team(failed, {}, 18, now) is failed
+    state["variants"][0]["generated_at"] = "2026-12-28T07:13:00+00:00"
+    assert with_team(failed, state, 18, now) is failed
     print("selfcheck ok")
 
 
